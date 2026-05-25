@@ -1,0 +1,34 @@
+#!/bin/sh
+
+. .githooks/lib/validate_structure.sh
+. .githooks/lib/validate_filenames.sh
+. .githooks/lib/validate_content.sh
+. .githooks/lib/validate_append_only.sh
+
+tmpfile=$(mktemp /tmp/pre-commit.XXXXXX)
+trap 'rm -f "$tmpfile"' EXIT
+
+git diff --cached --name-only --diff-filter=ACM | grep '\.txt$' > "$tmpfile"
+
+failed=0
+
+while IFS= read -r filepath; do
+    if ! validate_structure "$filepath"; then
+        printf 'ERROR: %s — invalid structure (file must be directly inside a V_N.N.N/ folder)\n' "$filepath" >&2
+        failed=1
+    fi
+    if ! validate_filenames "$filepath"; then
+        printf 'ERROR: %s — invalid filename (must be a positive integer with .txt extension)\n' "$filepath" >&2
+        failed=1
+    fi
+    if ! validate_content "$filepath"; then
+        printf 'ERROR: %s — content violation (no line may start with "delete")\n' "$filepath" >&2
+        failed=1
+    fi
+    if ! validate_append_only "$filepath"; then
+        printf 'ERROR: %s — append-only violation (existing lines may not be modified or removed)\n' "$filepath" >&2
+        failed=1
+    fi
+done < "$tmpfile"
+
+exit "$failed"
