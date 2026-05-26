@@ -1,34 +1,86 @@
 #!/bin/sh
+#
+# .githooks/pre-commit — validates every staged .txt file before a commit lands.
+#
+# Each rule lives in its own focused library file under lib/. This file is
+# only responsible for orchestration: discover staged files, run each validator
+# in turn, collect failures, and report them clearly.
+#
+# Rules enforced:
+#   [structure]    Files must live directly inside a V_N.N.N/ folder at the
+#                  repo root — nowhere else. (lib/validate_structure.sh)
+#   [filename]     The basename must be a positive integer with a .txt
+#                  extension: 1.txt, 42.txt, … (lib/validate_filenames.sh)
+#   [content]      No line may start with the word "delete" (case-sensitive).
+#                  (lib/validate_content.sh)
+#   [append-only]  Once committed, a file's existing lines are immutable —
+#                  only new lines may be appended. (lib/validate_append_only.sh)
+#
+# Exit 0 → all checks passed, commit proceeds.
+# Exit 1 → at least one check failed, commit is aborted.
 
+# Load each validator so its function is available in this shell's environment.
 . .githooks/lib/validate_structure.sh
 . .githooks/lib/validate_filenames.sh
 . .githooks/lib/validate_content.sh
 . .githooks/lib/validate_append_only.sh
 
-tmpfile=$(mktemp /tmp/pre-commit.XXXXXX)
-trap 'rm -f "$tmpfile"' EXIT
+# ── Collect the files that need checking ──────────────────────────────────────
+#
+# --diff-filter=ACM limits the list to Added, Copied, and Modified files.
+# Deleted files are intentionally excluded: a file being removed from the index
+# cannot introduce new content violations, and checking its (now-absent) staged
+# version would cause git show errors.
 
-git diff --cached --name-only --diff-filter=ACM | grep '\.txt$' > "$tmpfile"
+staged_files_list=$(mktemp /tmp/pre-commit-staged.XXXXXX)
+trap 'rm -f "$staged_files_list"' EXIT   # always clean up, even on early exit
 
-failed=0
+git diff --cached --name-only --diff-filter=ACM \
+    | grep '\.txt$' \
+    > "$staged_files_list"
 
-while IFS= read -r filepath; do
-    if ! validate_structure "$filepath"; then
-        printf 'ERROR: %s — invalid structure (file must be directly inside a V_N.N.N/ folder)\n' "$filepath" >&2
-        failed=1
-    fi
-    if ! validate_filenames "$filepath"; then
-        printf 'ERROR: %s — invalid filename (must be a positive integer with .txt extension)\n' "$filepath" >&2
-        failed=1
-    fi
-    if ! validate_content "$filepath"; then
-        printf 'ERROR: %s — content violation (no line may start with "delete")\n' "$filepath" >&2
-        failed=1
-    fi
-    if ! validate_append_only "$filepath"; then
-        printf 'ERROR: %s — append-only violation (existing lines may not be modified or removed)\n' "$filepath" >&2
-        failed=1
-    fi
-done < "$tmpfile"
+# ── Validate each file ────────────────────────────────────────────────────────
 
-exit "$failed"
+overall_failed=0
+
+while IFS= read -r staged_file; do
+
+    if ! validate_structure "$staged_file"; then
+        printf 'BLOCKED [structure]    %s\n' "$staged_file" >&2
+        printf '  > Files must live directly inside a V_N.N.N/ folder at the repo root.\n' >&2
+        printf '  > Valid example:   V_1.2.3/7.txt\n' >&2
+        printf '  > Invalid examples: loose.txt  subdir/V_1.0.0/1.txt  V_1.0.0/a/1.txt\n' >&2
+        overall_failed=1
+    fi
+
+    if ! validate_filenames "$staged_file"; then
+        printf 'BLOCKED [filename]     %s\n' "$staged_file" >&2
+        printf '  > Basename must be a positive integer with a .txt extension.\n' >&2
+        printf '  > Valid examples:   1.txt  2.txt  46.txt\n' >&2
+        printf '  > Invalid examples: 0.txt  01.txt  1.5.txt  notes.txt\n' >&2
+        overall_failed=1
+    fi
+
+    if ! validate_content "$staged_file"; then
+        printf 'BLOCKED [content]      %s\n' "$staged_file" >&2
+        printf '  > No line may begin with the word "delete" (case-sensitive).\n' >&2
+        printf '  > "Delete" and "DELETE" are allowed; "delete" is not.\n' >&2
+        overall_failed=1
+    fi
+
+    if ! validate_append_only "$staged_file"; then
+        printf 'BLOCKED [append-only]  %s\n' "$staged_file" >&2
+        printf '  > Lines that already exist in HEAD may not be changed or removed.\n' >&2
+        printf '  > You may only add new lines at the end of the file.\n' >&2
+        overall_failed=1
+    fi
+
+done < "$staged_files_list"
+
+# ── Final verdict ─────────────────────────────────────────────────────────────
+
+if [ "$overall_failed" -eq 1 ]; then
+    printf '\nCommit aborted — fix the errors listed above and try again.\n' >&2
+fi
+
+exit "$overall_failed"
